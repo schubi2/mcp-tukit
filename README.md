@@ -356,10 +356,48 @@ distributing files by hand. The installation then stays the same as in
 ## How it works
 
 ```
-agent ──MCP──▶ mcp-gateway ──stdio──▶ mcp-server-tukit ──D-Bus──▶ tukitd ──▶ snapshot (zypper, chrooted)
-               policy, approvals       mcpsrv_tukit_t                unconfined_service_t
-                                       root, CAP_SYS_ADMIN only      (root)
+agent ──MCP──▶ mcp-connect --server tukit
+                  │ 1. opens /run/mcp-gateway/mcp.sock
+                  │ 2. sends mcp-gateway/hello {"server":"tukit"}
+                  ▼
+               mcp-gateway (policy, approvals)
+                  │ 3. identifies the user through the kernel (uid, SELinux)
+                  │ 4. looks up "tukit" in servers.d, checks the policy
+                  │ 5. starts mcp-server-tukit in the sandbox (systemd unit)
+                  ▼ MCP over stdio
+               mcp-server-tukit ──D-Bus──▶ tukitd
+               mcpsrv_tukit_t              unconfined_service_t
+               root, CAP_SYS_ADMIN only    (root)
+                                           │ zypper, chrooted
+                                           ▼
+                                           snapshot
 ```
+
+The arrows are different connections:
+
+- **MCP** (Model Context Protocol) says *what* is spoken: JSON-RPC 2.0
+  messages such as `tools/list` and `tools/call`. **stdio** says *how* it
+  is carried: the standard input and output of a process, one JSON message
+  per line. "MCP over stdio" is the protocol over that carrier; MCP also
+  runs over HTTP.
+- **agent to `mcp-connect`:** the agent (the MCP client, for example Claude
+  Code) starts `mcp-connect --server tukit` as a child process and speaks
+  MCP with it over its stdin and stdout.
+- **`mcp-connect` to `mcp-gateway`:** over the gateway's Unix socket
+  `/run/mcp-gateway/mcp.sock`, with the same lines of JSON-RPC.
+  `mcp-connect` first sends the notification `mcp-gateway/hello` with the
+  server's name (the protocol itself names no server: the connection does),
+  and then only copies bytes in both directions. The gateway takes the
+  user from the kernel (the socket's peer credentials), not from anything
+  the client sends.
+- **`mcp-gateway` to `mcp-server-tukit`:** also MCP over stdio, but not a
+  plain pipe. The gateway is an MCP proxy that ends the client's session,
+  decides on every message (policy, approvals) and opens its own MCP
+  session to the server. It starts the server on the first call as a
+  transient systemd service in the sandbox, with its stdin and stdout on
+  one end of a socket pair that the gateway holds.
+- **`mcp-server-tukit` to `tukitd`:** not MCP: D-Bus calls on the system
+  bus. `tukitd` makes the snapshot.
 
 The server does **none of the privileged work itself**. Every tool is a
 call to tukitd (`org.opensuse.tukit` on the system bus), which creates
